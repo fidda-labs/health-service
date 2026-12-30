@@ -1,5 +1,5 @@
 """
-health_service: метрики сервера, контейнеры и сертификаты для основного сайта владельца.
+health_service: метрики сервера, контейнеры, сертификаты и входы для основного сайта владельца.
 Без БД и Redis, состояние в одном файле. См. README.md.
 """
 import asyncio
@@ -8,7 +8,8 @@ import logging
 import os
 import sys
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+from typing import Literal
 
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException
 from fastapi.exceptions import RequestValidationError
@@ -19,13 +20,17 @@ from pydantic import BaseModel, Field
 
 import push
 import report
+import ssh_changes
 import state
+from host_common import parse_address
 
+logger = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
 HEALTH_INTERNAL_SECRET = os.getenv("HEALTH_INTERNAL_SECRET", "")
 PUBLIC_URL = os.getenv("PUBLIC_URL", "")
+HOST_STALE_AFTER = timedelta(minutes=3)
 
 
 # --- Модели ---
@@ -42,6 +47,15 @@ class SubscribeOut(BaseModel):
 
 class Settings(BaseModel):
     interval_s: int = Field(ge=10, le=3600, description="Промежуток отправки в секундах, от 10 до 3600")
+
+
+class SshChangeIn(BaseModel):
+    action: Literal["add", "remove"] = Field(description="add - разрешить вход по паролю с адреса, remove - убрать")
+    address: str = Field(description="Один адрес IPv4 или IPv6 без маски, кроме 127.0.0.1 и ::1")
+
+
+class SshChangeOut(BaseModel):
+    id: str = Field(description="Номер заявки: по нему искать результат в changes")
 
 
 class PushError(BaseModel):
@@ -79,6 +93,28 @@ EX_CERTIFICATES = {"at": "2026-12-29T10:00:00Z", "items": [
     {"name": "example.com", "domains": ["example.com", "www.example.com"],
      "not_after": "2027-03-11T04:22:16Z", "days_left": 71},
 ]}
+EX_LOGINS = {"at": "2026-12-29T10:00:00Z", "since": "2026-12-22T10:00:00Z", "truncated": False, "items": [
+    {"id": "9f2c4be01d7a5e3386c1f0ab", "at": "2026-12-29T09:41:07Z", "service": "sudo", "user": "root", "by": "deploy",
+     "ip": NULL, "method": NULL, "key": NULL},
+    {"id": "03d81c6fa94e27b05512cc9e", "at": "2026-12-29T09:40:12Z", "service": "sshd", "user": "deploy", "by": NULL,
+     "ip": "203.0.113.10", "method": "publickey", "key": "SHA256:отпечаток-ключа"},
+]}
+EX_SESSIONS = {"at": "2026-12-29T10:00:00Z", "items": [
+    {"id": "118", "user": "deploy", "ip": "203.0.113.10", "service": "sshd", "tty": NULL,
+     "since": "2026-12-29T09:40:12Z", "state": "active"},
+]}
+EX_CHANGE_ID = "5d0c1f7e2b9a4c86a1f3e07d94b2c658"
+EX_SSH = {
+    "at": "2026-12-29T10:00:00Z", "root_login": "without-password", "password_login": "list",
+    "addresses": ["203.0.113.10", "2001:db8::10"], "loaded": True, "manage": "on",
+    "changes": [{"id": EX_CHANGE_ID, "action": "add", "address": "2001:db8::10", "at": "2026-12-29T09:30:02Z", "code": NULL}],
+}
+EX_MESSAGES = {"at": "2026-12-29T10:00:00Z", "since": "2026-12-22T10:00:00Z", "truncated": False, "items": [
+    {"id": "c41a09be7d52f6830e9b17d4", "at": "2026-12-29T09:52:30Z", "type": "rebuild", "text": "Новая страница отчётов",
+     "done": ["api"], "failed": ["web"]},
+    {"id": "77e0d2c85b1f4a96a3c8e015", "at": "2026-12-29T09:50:11Z", "type": "migration", "text": NULL,
+     "done": ["042_reports"], "failed": []},
+]}
 EX_REPORT = {
     "v": 1, "name": report.PROJECT_NAME, "at": "2026-12-29T10:00:20Z", "uptime_s": 1814400,
     "cpu": {"cores": 8, "load": [0.52, 0.61, 0.58]},
@@ -86,6 +122,7 @@ EX_REPORT = {
     "swap": {"total_mb": 4095, "used_mb": 310},
     "disk": {"total_gb": 76.4, "used_gb": 57.6, "free_gb": 18.8},
     "containers": EX_CONTAINERS, "certificates": EX_CERTIFICATES,
+    "logins": EX_LOGINS, "sessions": EX_SESSIONS, "ssh": EX_SSH, "messages": EX_MESSAGES,
 }
 EX_PUSH = {"interval_s": 30, "last_ok_at": "2026-12-29T09:59:50Z",
            "last_error": {"code": "HTTP_STATUS", "status": 500, "error": NULL}}
@@ -186,6 +223,87 @@ def get_certificates():
     return report.certificates()
 
 
+@external.get(
+    "/logins", response_model=report.Logins | None, summary="Входы на сервер",
+    description="Успешные входы за 7 дней: по SSH, с консоли и переход пользователя в root через su и sudo. "
+                "Обновляется раз в минуту. Если сбор входов выключен, ответ null.",
+    responses={200: _example("Список входов", EX_LOGINS), **R401},
+    dependencies=[Depends(subscriber)],
+)
+def get_logins():
+    return report.logins()
+
+
+@external.get(
+    "/sessions", response_model=report.Sessions | None, summary="Кто на сервере сейчас",
+    description="Открытые сессии. Обновляется раз в минуту. Если сбор входов выключен, ответ null.",
+    responses={200: _example("Список сессий", EX_SESSIONS), **R401},
+    dependencies=[Depends(subscriber)],
+)
+def get_sessions():
+    return report.sessions()
+
+
+@external.get(
+    "/ssh", response_model=report.Ssh | None, summary="Вход по SSH",
+    description="Как настроен вход по SSH, список адресов для входа по паролю и результаты заявок на его изменение. "
+                "Обновляется раз в минуту. Если показ SSH выключен, ответ null.",
+    responses={200: _example("Настройки входа", EX_SSH), **R401},
+    dependencies=[Depends(subscriber)],
+)
+def get_ssh():
+    return report.ssh()
+
+
+@external.get(
+    "/messages", response_model=report.Messages | None, summary="Служебные сообщения",
+    description="Что сервер сообщил о себе за 7 дней: пересборки, миграции и другое. Обновляется раз в минуту. "
+                "Сообщений не было - пустой список, сбор не удался - ответ null.",
+    responses={200: _example("Список сообщений", EX_MESSAGES), **R401},
+    dependencies=[Depends(subscriber)],
+)
+def get_messages():
+    return report.messages()
+
+
+@external.post(
+    "/ssh/changes", response_model=SshChangeOut, status_code=202, summary="Изменить список адресов SSH",
+    description="Добавляет или удаляет один адрес, с которого разрешён вход по паролю. Ответ 202 значит, что заявка "
+                "принята; сервер применяет её в течение минуты. Результат - в changes у GET /monitoring/ssh и в отправке, "
+                "запись с тем же id. Добавить имеющийся адрес или удалить отсутствующий - не ошибка.",
+    openapi_extra=_body({"action": "add", "address": "203.0.113.10"}),
+    responses={
+        202: _example("Заявка принята", {"id": EX_CHANGE_ID}),
+        400: _example("Нужен один адрес IPv4 или IPv6: без маски и не адрес самой машины вроде 127.0.0.1",
+                      {"detail": {"code": "ADDRESS_INVALID"}}),
+        **R401,
+        409: {"description": "MANAGE_UNAVAILABLE - список менять нельзя, причина в manage (значения - в описании раздела ssh). "
+                             "CHANGE_PENDING - предыдущая заявка ещё не обработана, повторить через минуту",
+              "content": {"application/json": {"example": {"detail": {"code": "MANAGE_UNAVAILABLE", "manage": "off"}}}}},
+        422: _example("Тело не JSON, action не add и не remove либо нет address", REQUEST_INVALID),
+        503: _example("Нет свежих данных о SSH с сервера: сбор выключен, не удался или не запускался больше 3 минут",
+                      {"detail": {"code": "HOST_STALE"}}),
+    },
+    dependencies=[Depends(subscriber)],
+)
+def change_ssh(data: SshChangeIn):
+    address = parse_address(data.address)
+    if not address:
+        raise HTTPException(400, {"code": "ADDRESS_INVALID"})
+    ssh = report.ssh()
+    if not ssh or datetime.now(timezone.utc) - ssh.at > HOST_STALE_AFTER:
+        raise HTTPException(503, {"code": "HOST_STALE"})
+    if ssh.manage != "on":
+        raise HTTPException(409, {"code": "MANAGE_UNAVAILABLE", "manage": ssh.manage})
+    try:
+        return {"id": ssh_changes.request(data.action, address)}
+    except ssh_changes.Pending:
+        raise HTTPException(409, {"code": "CHANGE_PENDING"})
+    except OSError as e:
+        logger.error("Заявка SSH не записана: %s", e)
+        raise HTTPException(409, {"code": "MANAGE_UNAVAILABLE", "manage": "not_configured"})
+
+
 @external.patch(
     "/settings", response_model=Settings, summary="Изменить промежуток отправки",
     description="Новый промежуток действует сразу.",
@@ -232,7 +350,7 @@ def report_webhook(data: report.Report):
 
 SCHEMA = json.loads(json.dumps(get_openapi(
     title="Мониторинг", version="1", routes=external.routes, webhooks=webhooks.routes,
-    description="Состояние сервера, контейнеров и сертификатов. Сервис сам присылает данные подписчику "
+    description="Состояние сервера, контейнеров, сертификатов и входов. Сервис сам присылает данные подписчику "
                 "и отвечает на запросы. Время везде в UTC.",
     servers=[{"url": PUBLIC_URL}] if PUBLIC_URL else None,
 )).replace(json.dumps(NULL), "null"))

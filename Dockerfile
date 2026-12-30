@@ -5,9 +5,10 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY main.py push.py report.py state.py ./
+COPY main.py push.py report.py state.py ssh_changes.py host_common.py ./
 
-RUN addgroup --system appgroup && adduser --system --ingroup appgroup appuser \
+# Группа с постоянным номером: по ней контейнер читает файлы сбора с хоста (host_common.py).
+RUN addgroup --system --gid 8620 appgroup && adduser --system --ingroup appgroup appuser \
  && mkdir -p /state && chown -R appuser:appgroup /app /state
 
 USER appuser

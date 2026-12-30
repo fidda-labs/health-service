@@ -4,3 +4,5 @@
 !push.py
 !report.py
 !state.py
+!ssh_changes.py
+!host_common.py
